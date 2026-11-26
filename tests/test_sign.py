@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
+import shutil
 import stat
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -130,12 +132,15 @@ def test_the_job_is_mains_and_its_environments(workflow: dict[str, Any]) -> None
             "inputs": {
                 "image": {"type": "string", "required": True},
                 "digest": {"type": "string", "required": True},
-            }
+            },
+            # Passed by name: `required` fails a run whose caller didn't pass it at all.
+            "secrets": {"FS_RELEASE_SIGNING_KEY": {"required": True}},
         }
     }
     assert list(workflow["jobs"]) == ["sign"]
     assert "permissions" not in workflow
     job = workflow["jobs"]["sign"]
+    assert job["runs-on"] == "ubuntu-24.04"
     assert job["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
     assert job["environment"] == "release-signing"
     assert job["permissions"] == {"contents": "read"}
@@ -166,9 +171,9 @@ def test_nothing_runs_the_callers_code(
         for forbidden in (r"\buv run\b", r"\bpip\b", r"\bmake\b", r"\./", r"\bcd\b", r"\bpushd\b"):
             assert not re.search(forbidden, code), line
 
-    # The script runs in the workspace, not in the checkout, so no uv or Python config of the
-    # caller's is found; and every other step is plain bash.
-    assert statement_step["shell"] == "uv run --no-project --python 3.14 python -I {0}"
+    # The script runs in the workspace, not in the checkout, with the runner's own Python in
+    # isolated mode; and every other step is plain bash.
+    assert statement_step["shell"] == "python3 -I {0}"
     assert all(s["shell"] == "bash" for s in steps if "run" in s and s is not statement_step)
 
 
@@ -176,6 +181,43 @@ def test_no_expression_is_spliced_into_a_script(steps: list[dict[str, Any]]) -> 
     # Inputs reach a script through env: only, so an image or digest can't become code.
     for step in steps:
         assert "${{" not in step.get("run", ""), step.get("name")
+
+
+def test_the_signing_job_fetches_nothing_unchecked(steps: list[dict[str, Any]]) -> None:
+    # No setup-uv or other tool download in the job that holds the key: the only programs in it
+    # are the runner's, the two pinned Actions and the checksummed minisign.
+    actions = [s["uses"].split("@")[0] for s in steps if "uses" in s]
+    assert actions == ["actions/checkout", "actions/upload-artifact"]
+    assert "setup-uv" not in SIGN.read_text()
+    fetching = [line for line in run_lines(steps) if re.search(r"\b(curl|wget|uv|pip)\b", line)]
+    assert len(fetching) == 1 and '"$MINISIGN_URL"' in fetching[0]
+
+
+RUNNERS_PYTHON = (3, 12)  # ubuntu-24.04's python3
+
+
+def test_the_script_is_the_runners_python(statement_step: dict[str, Any]) -> None:
+    ast.parse(statement_step["run"], feature_version=RUNNERS_PYTHON)
+    imports = {
+        alias.name.split(".")[0]
+        for node in ast.walk(ast.parse(statement_step["run"]))
+        if isinstance(node, ast.Import | ast.ImportFrom)
+        for alias in (
+            node.names if isinstance(node, ast.Import) else [ast.alias(node.module or "")]
+        )
+    }
+    assert imports <= {"datetime", "json", "os", "pathlib", "re", "subprocess", "sys"}
+
+
+@pytest.mark.skipif(shutil.which("python3.12") is None, reason="no python3.12 on PATH")
+def test_the_statement_script_runs_on_python_3_12(
+    merged_repo: Git, run_statement: Run, tmp_path: Path
+) -> None:
+    python = shutil.which("python3.12")
+    assert python
+    done = run_statement(merged_repo, python=python)
+    assert done.returncode == 0, done.stderr
+    assert statement_of(tmp_path)["sequence"] == 3
 
 
 def test_the_statement_script(merged_repo: Git, run_statement: Run, tmp_path: Path) -> None:
@@ -219,6 +261,12 @@ def test_a_root_commit_is_sequence_1(subject_repo: Git, run_statement: Run, tmp_
         ({"DIGEST": "sha256:" + "C" * 64}, "the digest"),
         ({"DIGEST": "sha512:" + "c" * 64}, "the digest"),
         ({"DIGEST": "sha256:" + "c" * 63}, "the digest"),
+        ({"DIGEST": "x" + DIGEST}, "the digest"),
+        ({"DIGEST": DIGEST + "\n"}, "the digest"),
+        ({"GITHUB_REPOSITORY": "torbjorntm/fs-demo/extra"}, "not owner/name"),
+        ({"GITHUB_REPOSITORY": "torbjorntm"}, "not owner/name"),
+        ({"GITHUB_RUN_ID": "9000000043a"}, "not a number"),
+        ({"GITHUB_RUN_ATTEMPT": "\u00b2"}, "not a number"),
         ({"GITHUB_SHA": "0" * 40}, "HEAD is not GITHUB_SHA"),
     ],
 )
@@ -302,6 +350,7 @@ def test_an_empty_key_fails_before_signing(
     done = run_bash(sign, tmp_path, **env)
     assert done.returncode != 0
     assert "FS_RELEASE_SIGNING_KEY is empty" in done.stdout
+    assert "by name" in done.stdout and "inherit" not in done.stdout
     assert not Path(f"{notes}.argv").exists()
     assert not (runner_temp(tmp_path) / "forma-sign.key").exists()
 
@@ -349,3 +398,15 @@ def test_the_example_statement_is_what_the_script_makes(
     [example_stamp] = stamp.findall(example)
     assert len(stamp.findall(made)) == 1
     assert stamp.sub(example_stamp, made) == example
+
+
+def test_the_readme_passes_the_key_by_name() -> None:
+    # `secrets: inherit` would hand the signer every secret the caller has.
+    readme = (ROOT / "README.md").read_text()
+    blocks = re.findall(r"```yaml\n(.*?)```", readme, flags=re.DOTALL)
+    [call] = [b for b in blocks if "forma-sign/.github/workflows/sign.yml@" in b]
+    assert "      FS_RELEASE_SIGNING_KEY: ${{ secrets.FS_RELEASE_SIGNING_KEY }}\n" in call
+    assert "inherit" not in call
+    assert "inherit" not in "\n".join(
+        line for line in SIGN.read_text().splitlines() if not line.lstrip().startswith("#")
+    )

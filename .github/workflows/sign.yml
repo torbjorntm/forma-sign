@@ -2,12 +2,14 @@ name: sign
 
 # Signs a release statement for the caller's commit on main: its repo, commit, first-parent
 # sequence, image and digest, with minisign. The caller pins this workflow by commit and passes
-# its secrets (`secrets: inherit`); the key is the caller's `release-signing` environment secret,
-# which only main can reach.
+# the one secret it needs, FS_RELEASE_SIGNING_KEY, by name, never with `secrets: inherit`, which
+# would hand this workflow every secret the caller has. The key is the caller's `release-signing`
+# environment secret, which only main can reach.
 #
 # It runs none of the caller's code. The caller's repository is checked out into subject-repo as
 # data, and the only programs that read it are `git rev-parse` and `git rev-list`. No step works
-# in it, and no script takes an input except through env:.
+# in it, and no script takes an input except through env:. The job downloads no tool but the
+# checksummed minisign: the statement script is stdlib Python, run with the runner's own python3.
 #
 # Actions are pinned by commit (the tag in the comment): a moved tag can't change what runs.
 on:
@@ -19,23 +21,20 @@ on:
       digest:
         type: string
         required: true
+    secrets:
+      # `required` fails a run whose caller didn't pass it; the sign step also fails it empty.
+      FS_RELEASE_SIGNING_KEY:
+        required: true
 
 jobs:
   sign:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release-signing
     permissions:
       contents: read
     steps:
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
-        with:
-          version: "0.13.6"
-          python-version: "3.14"
-          # Before the checkout, and with no cache: nothing of an earlier run, or of the
-          # caller's files, goes into setting up uv.
-          enable-cache: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           path: subject-repo
@@ -44,7 +43,7 @@ jobs:
 
       - name: Write the statement
         id: statement
-        shell: uv run --no-project --python 3.14 python -I {0}
+        shell: python3 -I {0}
         env:
           IMAGE: ${{ inputs.image }}
           DIGEST: ${{ inputs.digest }}
@@ -90,7 +89,7 @@ jobs:
               refuse("the digest is not sha256: and 64 lower-case hex digits")
           run_id = env.get("GITHUB_RUN_ID", "")
           run_attempt = env.get("GITHUB_RUN_ATTEMPT", "")
-          if not (run_id.isdigit() and run_attempt.isdigit()):
+          if not (re.fullmatch(r"[0-9]+", run_id) and re.fullmatch(r"[0-9]+", run_attempt)):
               refuse("GITHUB_RUN_ID or GITHUB_RUN_ATTEMPT is not a number")
 
           # A shallow checkout would count too few commits.
@@ -137,7 +136,7 @@ jobs:
           FS_RELEASE_SIGNING_KEY: ${{ secrets.FS_RELEASE_SIGNING_KEY }}
         run: |
           if [ -z "${FS_RELEASE_SIGNING_KEY:-}" ]; then
-            echo "::error::FS_RELEASE_SIGNING_KEY is empty: the caller must pass its secrets (secrets: inherit), and its release-signing environment must hold the key"
+            echo "::error::FS_RELEASE_SIGNING_KEY is empty: the caller must pass it by name under secrets:, and its release-signing environment must hold the key"
             exit 1
           fi
           key="$RUNNER_TEMP/forma-sign.key"

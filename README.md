@@ -34,19 +34,19 @@ It signs only a `push` to `refs/heads/main`. It refuses, and signs nothing, when
 
 ## It runs none of the caller's code
 
-The caller's repository is checked out into `subject-repo` with `persist-credentials: false`, as data. Only `git rev-parse` and `git rev-list --first-parent --count` read it. No step works in it, nothing in it is installed, built or run, and the inputs reach the statement script through `env:` only, never spliced into a script. The script is stdlib Python, run from the workspace with `python -I`.
+The caller's repository is checked out into `subject-repo` with `persist-credentials: false`, as data. Only `git rev-parse` and `git rev-list --first-parent --count` read it. No step works in it, nothing in it is installed, built or run, and the inputs reach the statement script through `env:` only, never spliced into a script. The script is stdlib Python, run from the workspace with the runner's own `python3 -I` on `ubuntu-24.04`.
 
-minisign is downloaded from its 0.12 release and checked against a pinned sha256 before it runs. Every Action is pinned by commit.
+The job downloads one tool: minisign, from its 0.12 release, checked against a pinned sha256 before it runs. Every Action is pinned by commit.
 
 ## The key
 
 The key is an unencrypted minisign secret key (`minisign -G -W`). It lives in the caller's GitHub environment `release-signing`, as the secret `FS_RELEASE_SIGNING_KEY`, with the environment's deployment branches set to `main` only. The signing job names that environment, so the caller's workflows never do.
 
-In the run, the key reaches one step's `env:`. That step writes it with a shell builtin to a `0600` file under `$RUNNER_TEMP`, unsets the variable and runs minisign on the file. The next step removes the file, whether or not signing succeeded. The key is never on a command line or in the log.
+The caller passes it by name (below), and the workflow declares it `required`. In the run, the key reaches one step's `env:`. That step writes it with a shell builtin to a `0600` file under `$RUNNER_TEMP`, unsets the variable and runs minisign on the file. The next step removes the file, whether or not signing succeeded. The key is never on a command line or in the log.
 
 ## How to call it
 
-Pin it by a commit on this repository's `main`, on one line, and pass your secrets:
+Pin it by a commit on this repository's `main`, on one line, and pass the key by name:
 
 ```yaml
 jobs:
@@ -61,11 +61,13 @@ jobs:
     with:
       image: ghcr.io/<owner>/<name>
       digest: ${{ needs.image.outputs.digest }}
-    secrets: inherit
+    secrets:
+      FS_RELEASE_SIGNING_KEY: ${{ secrets.FS_RELEASE_SIGNING_KEY }}
 ```
 
 - Write the image in lower case: `github.repository` keeps the owner's capitals.
 - Use a commit, not a tag or a branch: a commit is the only reference that can't move.
+- Pass the key by name, never with `secrets: inherit`: `inherit` would hand the signer every secret your repository and organization have, and it works only within one organization. The name may exist only in your `release-signing` environment. A run on any other branch passes an empty value, and the signer fails it.
 - Don't name the environment in your workflows: the signer names it.
 
 ## Development

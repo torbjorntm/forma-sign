@@ -138,11 +138,16 @@ Run = Callable[..., subprocess.CompletedProcess[str]]
 
 @pytest.fixture
 def run_statement(statement_step: dict[str, Any], tmp_path: Path) -> Run:
-    """Run the statement step's script as the workflow does, with `python -I`, in `work/`."""
+    """Run the statement step's script as the workflow does, with `python -I`, in `work/`.
+
+    `python` is the interpreter: this test run's own by default.
+    """
     script = tmp_path / "statement.py"
     script.write_text(statement_step["run"])
 
-    def run(repo: Git, **changes: str) -> subprocess.CompletedProcess[str]:
+    def run(
+        repo: Git, python: str = sys.executable, **changes: str
+    ) -> subprocess.CompletedProcess[str]:
         values = {
             "GITHUB_EVENT_NAME": "push",
             "GITHUB_REF": "refs/heads/main",
@@ -159,7 +164,7 @@ def run_statement(statement_step: dict[str, Any], tmp_path: Path) -> Run:
         }
         values.update(changes)
         return subprocess.run(
-            [sys.executable, "-I", str(script)],
+            [python, "-I", str(script)],
             cwd=repo.path.parent,
             env=child_env(**values),
             capture_output=True,
