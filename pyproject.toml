@@ -1,0 +1,30 @@
+[project]
+name = "forma-sign"
+version = "0.1.0"
+description = "A reusable GitHub Actions workflow that signs a commit's release statement with minisign"
+requires-python = ">=3.14"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "ruff==0.17.5",
+    "pyyaml==6.0.3",
+]
+
+[tool.uv]
+# Only releases at least two weeks old (the workspace rule): a brand-new release, or a hijacked
+# one, never reaches a lock before it has been out that long.
+exclude-newer = "14 days"
+# Nothing here is a package: the repo is a workflow and its tests.
+package = false
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"

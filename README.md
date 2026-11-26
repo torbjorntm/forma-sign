@@ -1,0 +1,79 @@
+# forma-sign
+
+One reusable GitHub Actions workflow, `.github/workflows/sign.yml`, that signs a release statement for a commit on a repository's `main`. Maintained by Forma Systems.
+
+## What it signs
+
+A statement in the format `fs-release-statement/1`: JSON, signed as its exact bytes with [minisign](https://jedisct1.github.io/minisign/) 0.12 (Ed25519, prehashed).
+
+| Field | What it holds |
+|---|---|
+| `format` | `fs-release-statement/1` |
+| `kind` | `image` |
+| `repo` | the caller's `owner/name` (`GITHUB_REPOSITORY`) |
+| `commit` | the pushed commit, 40 hex digits |
+| `sequence` | the commit's first-parent count on `main`, from 1 |
+| `image` | `ghcr.io/<repo>`, in lower case |
+| `digest` | the image's digest, `sha256:` and 64 hex digits |
+| `run` | `{"id": …, "attempt": …}` of the signing run |
+| `signed_at` | the time it was signed, UTC, to the second |
+
+The signature's trusted comment is `fs-release-statement/1 <repo> <sequence> <commit>`, so a signature made for one statement can't be put on another. `examples/statement.json` is one the tests make.
+
+The run's artifact is `release`, holding `statement.json` and `statement.json.minisig`.
+
+## What it refuses
+
+It signs only a `push` to `refs/heads/main`. It refuses, and signs nothing, when:
+
+- the event isn't a push, or the ref isn't `refs/heads/main`;
+- the image isn't `ghcr.io/<repo>` in lower case;
+- the digest isn't `sha256:` and 64 lower-case hex digits;
+- the checkout is shallow, or its `HEAD` isn't the run's commit (`GITHUB_SHA`);
+- the signing key is empty.
+
+## It runs none of the caller's code
+
+The caller's repository is checked out into `subject-repo` with `persist-credentials: false`, as data. Only `git rev-parse` and `git rev-list --first-parent --count` read it. No step works in it, nothing in it is installed, built or run, and the inputs reach the statement script through `env:` only, never spliced into a script. The script is stdlib Python, run from the workspace with `python -I`.
+
+minisign is downloaded from its 0.12 release and checked against a pinned sha256 before it runs. Every Action is pinned by commit.
+
+## The key
+
+The key is an unencrypted minisign secret key (`minisign -G -W`). It lives in the caller's GitHub environment `release-signing`, as the secret `FS_RELEASE_SIGNING_KEY`, with the environment's deployment branches set to `main` only. The signing job names that environment, so the caller's workflows never do.
+
+In the run, the key reaches one step's `env:`. That step writes it with a shell builtin to a `0600` file under `$RUNNER_TEMP`, unsets the variable and runs minisign on the file. The next step removes the file, whether or not signing succeeded. The key is never on a command line or in the log.
+
+## How to call it
+
+Pin it by a commit on this repository's `main`, on one line, and pass your secrets:
+
+```yaml
+jobs:
+  # ... a job `image` that pushes the image and outputs its digest ...
+
+  sign:
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: torbjorntm/forma-sign/.github/workflows/sign.yml@<40-hex commit>  # <tag or date>
+    with:
+      image: ghcr.io/<owner>/<name>
+      digest: ${{ needs.image.outputs.digest }}
+    secrets: inherit
+```
+
+- Write the image in lower case: `github.repository` keeps the owner's capitals.
+- Use a commit, not a tag or a branch: a commit is the only reference that can't move.
+- Don't name the environment in your workflows: the signer names it.
+
+## Development
+
+```bash
+uv sync --locked
+uv run ruff check . && uv run ruff format --check .
+uv run pytest -q
+```
+
+The tests read the workflow as data: they check the pins, the job's conditions, where the key goes and that nothing touches the checkout but git. They run the statement script, and the signing step with a stand-in minisign, in temporary git repositories.

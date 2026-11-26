@@ -1,0 +1,14 @@
+{
+  "format": "fs-release-statement/1",
+  "kind": "image",
+  "repo": "torbjorntm/fs-demo",
+  "commit": "b878e3f58f31eabcb199ce8afd06b5232971ecd9",
+  "sequence": 3,
+  "image": "ghcr.io/torbjorntm/fs-demo",
+  "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "run": {
+    "id": 9000000043,
+    "attempt": 1
+  },
+  "signed_at": "2026-11-26T18:52:02+00:00"
+}
