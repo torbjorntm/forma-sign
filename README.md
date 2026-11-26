@@ -67,7 +67,7 @@ jobs:
 
 - Write the image in lower case: `github.repository` keeps the owner's capitals.
 - Use a commit, not a tag or a branch: a commit is the only reference that can't move.
-- Pass the key by name, never with `secrets: inherit`: `inherit` would hand the signer every secret your repository and organization have, and it works only within one organization. The name may exist only in your `release-signing` environment. A run on any other branch passes an empty value, and the signer fails it.
+- Pass the key by name, never with `secrets: inherit`: `inherit` would hand the signer every secret your repository and organization have, and it works only within one organization. The name may exist only in your `release-signing` environment. The signer's job runs only for a push to `main` (its `if:`): a run on any other branch, or for any other event, skips it, so it never reaches the key. The sign step also fails a run whose key is empty.
 - Don't name the environment in your workflows: the signer names it.
 
 ## Development
