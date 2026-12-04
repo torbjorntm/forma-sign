@@ -22,6 +22,9 @@ DIGEST = "sha256:" + "c" * 64
 RUN_ID = "9000000043"
 RUN_ATTEMPT = "1"
 
+# Seconds a test's child may take: a hung git or script fails its test instead of the run.
+CHILD_TIMEOUT = 60
+
 
 def child_env(*names: str, **values: str) -> dict[str, str]:
     """``PATH``, the named variables the caller has set, then ``values`` on top.
@@ -93,6 +96,7 @@ class Git:
             capture_output=True,
             text=True,
             check=True,
+            timeout=CHILD_TIMEOUT,
         )
         return done.stdout.strip()
 
@@ -170,6 +174,7 @@ def run_statement(statement_step: dict[str, Any], tmp_path: Path) -> Run:
             capture_output=True,
             text=True,
             check=False,
+            timeout=CHILD_TIMEOUT,
         )
 
     return run

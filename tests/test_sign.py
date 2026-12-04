@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from conftest import (
+    CHILD_TIMEOUT,
     DIGEST,
     IMAGE,
     REPO,
@@ -57,9 +58,6 @@ MINISIGN_SHA256 = "9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957
 MINISIGN = '"$RUNNER_TEMP/minisign/minisign-linux/x86_64/minisign"'
 
 KEY_SECRET = "${{ secrets.FS_RELEASE_SIGNING_KEY }}"
-
-# Seconds a test's child may take: a hung git or script fails its test instead of the run.
-CHILD_TIMEOUT = 60
 # Made up: shaped like a minisign secret key file, and no key at all.
 MADE_UP_KEY = "untrusted comment: made-up test key\nRWRTY0Iy-made-up-test-key-not-a-real-one"
 
