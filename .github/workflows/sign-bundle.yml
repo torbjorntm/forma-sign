@@ -52,10 +52,9 @@ jobs:
           DIGEST: ${{ inputs.digest }}
           ARCH: ${{ inputs.arch }}
         run: |
-          # The bundle's statement for this run's commit, in stdlib Python. git is the only
-          # program it runs, on the checkout, and it refuses anything but a push to main. A
-          # refusal is one line that names no input, so nothing the caller chose is echoed into
-          # the log.
+          # The statement for this run's commit, in stdlib Python. git is the only program it
+          # runs, on the checkout, and it refuses anything but a push to main. A refusal is one
+          # line that names no input, so nothing the caller chose is echoed into the log.
           import json
           import os
           import re

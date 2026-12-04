@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import hashlib
 import json
 import os
@@ -430,6 +431,9 @@ BUNDLE_REPO = "torbjorntm/fs-platform"
 BUNDLE_DIGEST = "sha256:" + "d" * 64
 BUNDLE_ARCH = "x86_64"
 
+# Seconds a test's child may take: a hung git or script fails its test instead of the run.
+CHILD_TIMEOUT = 60
+
 BUNDLE_STATEMENT_KEYS = [
     "format",
     "kind",
@@ -496,6 +500,7 @@ def run_bundle(bundle_statement_step: dict[str, Any], tmp_path: Path) -> Run:
             capture_output=True,
             text=True,
             check=False,
+            timeout=CHILD_TIMEOUT,
         )
 
     return run
@@ -600,6 +605,7 @@ def test_a_shallow_bundle_checkout_is_refused(
         ["git", "clone", "--quiet", "--depth", "1", f"file://{merged_repo.path}", shallow.path],
         env=merged_repo.env(),
         check=True,
+        timeout=CHILD_TIMEOUT,
     )
     done = run_bundle(shallow)
     assert done.returncode != 0
@@ -771,6 +777,58 @@ def test_sign_bundle_is_sign_yml_but_its_statement(
             }
         else:
             assert bundle_step == step
+
+
+# Every line where the bundle's statement script differs from sign.yml's, hunk by hunk: the arch
+# check for the image's, the fields, and the comment. Everything else, the event, ref, repo,
+# digest and run-id checks, the shallow and HEAD checks, and the file writes, is sign.yml's text.
+SCRIPT_DIFFERENCES = [
+    ([], ['NAME = "fs-agent"', 'ARCHES = ("x86_64", "aarch64")']),
+    (
+        [
+            'image = env.get("IMAGE", "")',
+            'if image != f"ghcr.io/{repo}".lower():',
+            'refuse("the image is not ghcr.io/<repo> in lower case")',
+        ],
+        [],
+    ),
+    (
+        [],
+        [
+            'arch = env.get("ARCH", "")',
+            "if arch not in ARCHES:",
+            'refuse("the arch is not x86_64 or aarch64")',
+        ],
+    ),
+    (['"kind": "image",'], ['"kind": "bundle",']),
+    (['"image": image,'], ['"name": NAME,', '"arch": arch,']),
+    (
+        ['comment = f"{FORMAT} {repo} {sequence} {commit}"'],
+        [
+            "# The comment names the kind: a signature made for an image's statement can't be put",
+            "# on a bundle's, nor the other way round.",
+            'comment = f"{FORMAT} bundle {repo} {sequence} {commit}"',
+        ],
+    ),
+]
+
+
+def test_the_bundle_script_shares_sign_ymls_refusals(
+    statement_step: dict[str, Any], bundle_statement_step: dict[str, Any]
+) -> None:
+    image = statement_step["run"].splitlines()
+    bundle = bundle_statement_step["run"].splitlines()
+    matcher = difflib.SequenceMatcher(a=image, b=bundle, autojunk=False)
+    hunks = [
+        ([line.strip() for line in image[i1:i2]], [line.strip() for line in bundle[j1:j2]])
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes()
+        if tag != "equal"
+    ]
+    assert hunks == SCRIPT_DIFFERENCES
+    # So every refusal but the image's is the same line, in the same order, in both.
+    refusals = [line for line in image if "refuse(" in line and "the image" not in line]
+    assert [line for line in bundle if "refuse(" in line and "the arch" not in line] == refusals
+    assert len(refusals) == 9
 
 
 @pytest.mark.skipif(shutil.which("python3.12") is None, reason="no python3.12 on PATH")
