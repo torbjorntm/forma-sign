@@ -57,6 +57,9 @@ MINISIGN_SHA256 = "9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957
 MINISIGN = '"$RUNNER_TEMP/minisign/minisign-linux/x86_64/minisign"'
 
 KEY_SECRET = "${{ secrets.FS_RELEASE_SIGNING_KEY }}"
+
+# Seconds a test's child may take: a hung git or script fails its test instead of the run.
+CHILD_TIMEOUT = 60
 # Made up: shaped like a minisign secret key file, and no key at all.
 MADE_UP_KEY = "untrusted comment: made-up test key\nRWRTY0Iy-made-up-test-key-not-a-real-one"
 
@@ -100,6 +103,7 @@ def run_bash(step: dict[str, Any], tmp_path: Path, **env: str) -> subprocess.Com
         capture_output=True,
         text=True,
         check=False,
+        timeout=CHILD_TIMEOUT,
     )
 
 
@@ -302,6 +306,7 @@ def test_a_shallow_checkout_is_refused(
         ["git", "clone", "--quiet", "--depth", "1", f"file://{merged_repo.path}", shallow.path],
         env=merged_repo.env(),
         check=True,
+        timeout=CHILD_TIMEOUT,
     )
     done = run_statement(shallow)
     assert done.returncode != 0
@@ -430,9 +435,6 @@ def test_the_readme_passes_the_key_by_name(signer: Path) -> None:
 BUNDLE_REPO = "torbjorntm/fs-platform"
 BUNDLE_DIGEST = "sha256:" + "d" * 64
 BUNDLE_ARCH = "x86_64"
-
-# Seconds a test's child may take: a hung git or script fails its test instead of the run.
-CHILD_TIMEOUT = 60
 
 BUNDLE_STATEMENT_KEYS = [
     "format",
