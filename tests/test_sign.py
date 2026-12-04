@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
+import os
 import re
 import shutil
 import stat
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,6 +21,8 @@ from conftest import (
     IMAGE,
     REPO,
     ROOT,
+    RUN_ATTEMPT,
+    RUN_ID,
     SIGN,
     Git,
     Run,
@@ -28,6 +33,12 @@ from conftest import (
 
 WORKFLOWS = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
 EXAMPLE = ROOT / "examples" / "statement.json"
+SIGN_BUNDLE = ROOT / ".github" / "workflows" / "sign-bundle.yml"
+BUNDLE_EXAMPLE = ROOT / "examples" / "bundle-statement.json"
+
+# sign.yml as it is at fs-platform's SIGNER_FLOOR (forma-sign 3c345b5): the bundle kind is a new
+# file, so every caller's pin of sign.yml signs what it signed before.
+SIGN_SHA256 = "1f081851b1c89568e4b701b72bbb0d077a99d288d4c91abe94b0e9df5c7db862"
 
 # Ruling 13: every Action, by commit, with its tag in the comment.
 PINS = {
@@ -108,7 +119,7 @@ def fake_minisign(tmp_path: Path) -> Path:
 
 
 def test_every_action_is_pinned_by_commit() -> None:
-    assert [w.name for w in WORKFLOWS] == ["ci.yml", "sign.yml"]
+    assert [w.name for w in WORKFLOWS] == ["ci.yml", "sign-bundle.yml", "sign.yml"]
     seen = set()
     for workflow in WORKFLOWS:
         for line in workflow.read_text().splitlines():
@@ -400,13 +411,387 @@ def test_the_example_statement_is_what_the_script_makes(
     assert stamp.sub(example_stamp, made) == example
 
 
-def test_the_readme_passes_the_key_by_name() -> None:
+@pytest.mark.parametrize("signer", [SIGN, SIGN_BUNDLE], ids=lambda p: p.name)
+def test_the_readme_passes_the_key_by_name(signer: Path) -> None:
     # `secrets: inherit` would hand the signer every secret the caller has.
     readme = (ROOT / "README.md").read_text()
     blocks = re.findall(r"```yaml\n(.*?)```", readme, flags=re.DOTALL)
-    [call] = [b for b in blocks if "forma-sign/.github/workflows/sign.yml@" in b]
+    [call] = [b for b in blocks if f"forma-sign/.github/workflows/{signer.name}@" in b]
     assert "      FS_RELEASE_SIGNING_KEY: ${{ secrets.FS_RELEASE_SIGNING_KEY }}\n" in call
     assert "inherit" not in call
     assert "inherit" not in "\n".join(
-        line for line in SIGN.read_text().splitlines() if not line.lstrip().startswith("#")
+        line for line in signer.read_text().splitlines() if not line.lstrip().startswith("#")
     )
+
+
+# The bundle kind: sign-bundle.yml signs fs-platform's agent bundle as sign.yml signs an image.
+
+BUNDLE_REPO = "torbjorntm/fs-platform"
+BUNDLE_DIGEST = "sha256:" + "d" * 64
+BUNDLE_ARCH = "x86_64"
+
+BUNDLE_STATEMENT_KEYS = [
+    "format",
+    "kind",
+    "repo",
+    "commit",
+    "sequence",
+    "name",
+    "arch",
+    "digest",
+    "run",
+    "signed_at",
+]
+
+
+def test_sign_yml_is_unchanged() -> None:
+    assert hashlib.sha256(SIGN.read_bytes()).hexdigest() == SIGN_SHA256
+
+
+@pytest.fixture
+def bundle_workflow() -> dict[str, Any]:
+    return load(SIGN_BUNDLE)
+
+
+@pytest.fixture
+def bundle_steps(bundle_workflow: dict[str, Any]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = bundle_workflow["jobs"]["sign"]["steps"]
+    return result
+
+
+@pytest.fixture
+def bundle_statement_step(bundle_steps: list[dict[str, Any]]) -> dict[str, Any]:
+    [step] = [s for s in bundle_steps if s.get("id") == "statement"]
+    return step
+
+
+@pytest.fixture
+def run_bundle(bundle_statement_step: dict[str, Any], tmp_path: Path) -> Run:
+    """Run sign-bundle.yml's statement script as the workflow does, with `python -I`, in `work/`."""
+    script = tmp_path / "bundle-statement.py"
+    script.write_text(bundle_statement_step["run"])
+
+    def run(
+        repo: Git, python: str = sys.executable, **changes: str
+    ) -> subprocess.CompletedProcess[str]:
+        values = {
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REPOSITORY": BUNDLE_REPO,
+            "GITHUB_SHA": repo("rev-parse", "HEAD"),
+            "GITHUB_RUN_ID": RUN_ID,
+            "GITHUB_RUN_ATTEMPT": RUN_ATTEMPT,
+            "DIGEST": BUNDLE_DIGEST,
+            "ARCH": BUNDLE_ARCH,
+            "RUNNER_TEMP": str(runner_temp(tmp_path)),
+            "HOME": str(repo.home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        values.update(changes)
+        return subprocess.run(
+            [python, "-I", str(script)],
+            cwd=repo.path.parent,
+            env=child_env(**values),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    return run
+
+
+def assert_signed_nothing(tmp_path: Path) -> None:
+    assert not (runner_temp(tmp_path) / "release").exists()
+    assert not (runner_temp(tmp_path) / "trusted-comment").exists()
+
+
+def test_bundle_statement_has_exactly_its_fields(
+    merged_repo: Git, run_bundle: Run, tmp_path: Path
+) -> None:
+    done = run_bundle(merged_repo)
+    assert done.returncode == 0, done.stderr
+    statement = statement_of(tmp_path)
+
+    assert list(statement) == BUNDLE_STATEMENT_KEYS
+    assert statement["format"] == "fs-release-statement/1"
+    assert statement["kind"] == "bundle"
+    assert statement["repo"] == BUNDLE_REPO
+    assert statement["commit"] == merged_repo("rev-parse", "HEAD")
+    assert statement["sequence"] == 3
+    assert statement["name"] == "fs-agent"
+    assert statement["arch"] == BUNDLE_ARCH
+    assert statement["digest"] == BUNDLE_DIGEST
+    assert statement["run"] == {"id": 9000000043, "attempt": 1}
+    signed_at = datetime.fromisoformat(statement["signed_at"])
+    assert signed_at.utcoffset() == timedelta(0)
+    assert abs(datetime.now(UTC) - signed_at) < timedelta(minutes=1)
+
+    # The other arch.
+    (tmp_path / "other").mkdir()
+    done = run_bundle(merged_repo, ARCH="aarch64", RUNNER_TEMP=str(tmp_path / "other"))
+    assert done.returncode == 0, done.stderr
+    other = json.loads((tmp_path / "other" / "release" / "statement.json").read_text())
+    assert other["arch"] == "aarch64"
+
+
+def test_a_root_commit_is_bundle_sequence_1(
+    subject_repo: Git, run_bundle: Run, tmp_path: Path
+) -> None:
+    subject_repo.commit("root")
+    done = run_bundle(subject_repo)
+    assert done.returncode == 0, done.stderr
+    assert statement_of(tmp_path)["sequence"] == 1
+
+
+def test_bundle_comment_names_the_kind(merged_repo: Git, run_bundle: Run, tmp_path: Path) -> None:
+    done = run_bundle(merged_repo)
+    assert done.returncode == 0, done.stderr
+    head = merged_repo("rev-parse", "HEAD")
+    comment = (runner_temp(tmp_path) / "trusted-comment").read_text()
+    # The kind sits where an image's comment has its repo, so no image comment is a bundle's.
+    assert comment == f"fs-release-statement/1 bundle {BUNDLE_REPO} 3 {head}"
+    assert done.stdout == comment + "\n"
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"GITHUB_EVENT_NAME": "pull_request"}, "the event is not a push"),
+        ({"GITHUB_EVENT_NAME": "workflow_dispatch"}, "the event is not a push"),
+        ({"GITHUB_REF": "refs/heads/feature"}, "the ref is not refs/heads/main"),
+        ({"GITHUB_REF": "refs/tags/main"}, "the ref is not refs/heads/main"),
+        ({"DIGEST": "sha256:" + "D" * 64}, "the digest is not sha256:"),
+        ({"DIGEST": "sha512:" + "d" * 64}, "the digest is not sha256:"),
+        ({"DIGEST": "sha256:" + "d" * 63}, "the digest is not sha256:"),
+        ({"DIGEST": BUNDLE_DIGEST + "\n"}, "the digest is not sha256:"),
+        ({"DIGEST": ""}, "the digest is not sha256:"),
+        ({"ARCH": "arm64"}, "the arch is not x86_64 or aarch64"),
+        ({"ARCH": "amd64"}, "the arch is not x86_64 or aarch64"),
+        ({"ARCH": "X86_64"}, "the arch is not x86_64 or aarch64"),
+        ({"ARCH": "x86_64\n"}, "the arch is not x86_64 or aarch64"),
+        ({"ARCH": " aarch64"}, "the arch is not x86_64 or aarch64"),
+        ({"ARCH": ""}, "the arch is not x86_64 or aarch64"),
+        ({"GITHUB_REPOSITORY": "torbjorntm/fs-platform/extra"}, "not owner/name"),
+        ({"GITHUB_RUN_ID": "9000000043a"}, "not a number"),
+        ({"GITHUB_SHA": "0" * 40}, "the checkout's HEAD is not GITHUB_SHA"),
+    ],
+)
+def test_the_bundle_statement_refuses(
+    merged_repo: Git, run_bundle: Run, tmp_path: Path, changes: dict[str, str], reason: str
+) -> None:
+    done = run_bundle(merged_repo, **changes)
+    assert done.returncode != 0
+    [line] = done.stderr.splitlines()
+    assert line.startswith("refused: ") and reason in line, line
+    # A refusal names no input, so nothing the caller chose reaches the log.
+    for value in changes.values():
+        if value.strip():
+            assert value.strip() not in line.removeprefix("refused: ").replace(reason, "")
+    assert done.stdout == ""
+    assert_signed_nothing(tmp_path)
+
+
+def test_a_shallow_bundle_checkout_is_refused(
+    merged_repo: Git, run_bundle: Run, tmp_path: Path
+) -> None:
+    shallow = Git(tmp_path / "shallow" / "subject-repo")
+    subprocess.run(
+        ["git", "clone", "--quiet", "--depth", "1", f"file://{merged_repo.path}", shallow.path],
+        env=merged_repo.env(),
+        check=True,
+    )
+    done = run_bundle(shallow)
+    assert done.returncode != 0
+    [line] = done.stderr.splitlines()
+    assert line == "refused: the checkout is shallow"
+    assert_signed_nothing(tmp_path)
+
+
+@pytest.mark.parametrize("value", ["", None])
+def test_an_empty_key_signs_no_bundle(
+    bundle_steps: list[dict[str, Any]], tmp_path: Path, value: str | None
+) -> None:
+    sign = step_with_env(bundle_steps, "FS_RELEASE_SIGNING_KEY")
+    notes = fake_minisign(tmp_path)
+    env = {} if value is None else {"FS_RELEASE_SIGNING_KEY": value}
+    done = run_bash(sign, tmp_path, **env)
+    assert done.returncode != 0
+    assert "FS_RELEASE_SIGNING_KEY is empty" in done.stdout
+    assert not Path(f"{notes}.argv").exists()
+    assert not (runner_temp(tmp_path) / "forma-sign.key").exists()
+
+
+def test_a_bundle_is_signed_with_its_comment_and_the_key_from_a_file(
+    merged_repo: Git, run_bundle: Run, bundle_steps: list[dict[str, Any]], tmp_path: Path
+) -> None:
+    done = run_bundle(merged_repo)
+    assert done.returncode == 0, done.stderr
+    notes = fake_minisign(tmp_path)
+    sign = step_with_env(bundle_steps, "FS_RELEASE_SIGNING_KEY")
+    done = run_bash(sign, tmp_path, FS_RELEASE_SIGNING_KEY=MADE_UP_KEY)
+    assert done.returncode == 0, done.stderr
+
+    key = runner_temp(tmp_path) / "forma-sign.key"
+    assert stat.S_IMODE(key.stat().st_mode) == 0o600
+    argv = Path(f"{notes}.argv").read_text().splitlines()
+    assert MADE_UP_KEY.splitlines()[1] not in "\n".join(argv)
+    assert argv[:3] == ["-S", "-s", str(key)]
+    assert "-H" not in argv
+    release = runner_temp(tmp_path) / "release"
+    assert argv[argv.index("-m") + 1] == str(release / "statement.json")
+    assert argv[argv.index("-x") + 1] == str(release / "statement.json.minisig")
+    head = merged_repo("rev-parse", "HEAD")
+    assert argv[argv.index("-t") + 1] == f"fs-release-statement/1 bundle {BUNDLE_REPO} 3 {head}"
+    assert Path(f"{notes}.env").read_text() == "not-given\n"
+
+
+def test_sign_bundle_follows_the_rules(
+    bundle_workflow: dict[str, Any],
+    bundle_steps: list[dict[str, Any]],
+    bundle_statement_step: dict[str, Any],
+) -> None:
+    text = SIGN_BUNDLE.read_text()
+
+    # Its interface: the bundle's digest and arch, and the key, required and passed by name.
+    assert bundle_workflow["on"] == {
+        "workflow_call": {
+            "inputs": {
+                "digest": {"type": "string", "required": True},
+                "arch": {"type": "string", "required": True},
+            },
+            "secrets": {"FS_RELEASE_SIGNING_KEY": {"required": True}},
+        }
+    }
+
+    # The job: main's push only, the environment, read-only, and nothing that hides a failure.
+    assert list(bundle_workflow["jobs"]) == ["sign"]
+    assert "permissions" not in bundle_workflow
+    job = bundle_workflow["jobs"]["sign"]
+    assert job["runs-on"] == "ubuntu-24.04"
+    assert job["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+    assert job["environment"] == "release-signing"
+    assert job["permissions"] == {"contents": "read"}
+    assert "continue-on-error" not in text
+    assert "defaults" not in bundle_workflow and "defaults" not in job
+    assert all("working-directory" not in step for step in bundle_steps)
+
+    # Pinned Actions (each line is also checked against PINS above), and no tool installer.
+    actions = [s["uses"] for s in bundle_steps if "uses" in s]
+    assert [a.split("@")[0] for a in actions] == ["actions/checkout", "actions/upload-artifact"]
+    for action in actions:
+        name, commit = action.split("@")
+        assert PINS[name][0] == commit
+    assert "setup-uv" not in text
+    fetching = [
+        line for line in run_lines(bundle_steps) if re.search(r"\b(curl|wget|uv|pip)\b", line)
+    ]
+    assert len(fetching) == 1 and '"$MINISIGN_URL"' in fetching[0]
+    fetch = step_with_env(bundle_steps, "MINISIGN_URL")
+    assert fetch["env"] == {"MINISIGN_URL": MINISIGN_URL, "MINISIGN_SHA256": MINISIGN_SHA256}
+
+    # The key: one step's env:, nowhere else, never traced.
+    assert text.count("secrets.") == 1
+    assert text.count(KEY_SECRET) == 1
+    sign = step_with_env(bundle_steps, "FS_RELEASE_SIGNING_KEY")
+    assert sign["env"] == {"FS_RELEASE_SIGNING_KEY": KEY_SECRET}
+    assert "set -x" not in text
+    [remove] = [s for s in bundle_steps if "forma-sign.key" in s.get("run", "") and s is not sign]
+    assert remove["if"] == "always()"
+    assert bundle_steps.index(remove) == bundle_steps.index(sign) + 1
+
+    # No expression in a script: inputs reach a script through env: only.
+    for step in bundle_steps:
+        assert "${{" not in step.get("run", ""), step.get("name")
+    assert bundle_statement_step["env"] == {
+        "DIGEST": "${{ inputs.digest }}",
+        "ARCH": "${{ inputs.arch }}",
+    }
+
+    # The caller's checkout is data: only git rev-parse and rev-list read it.
+    [checkout] = [s for s in bundle_steps if s.get("uses", "").startswith("actions/checkout@")]
+    assert checkout["with"] == {
+        "path": "subject-repo",
+        "fetch-depth": 0,
+        "persist-credentials": False,
+    }
+    lines = [line.strip() for line in text.splitlines()]
+    naming = [line for line in lines if "subject-repo" in line and not line.startswith("#")]
+    assert naming.count("path: subject-repo") == 1
+    for line in naming:
+        if line != "path: subject-repo":
+            assert re.search(r'\["git", "-C", "subject-repo", "(rev-parse|rev-list)"', line), line
+    for line in run_lines(bundle_steps):
+        code = line.split("#")[0]
+        for forbidden in (r"\buv run\b", r"\bpip\b", r"\bmake\b", r"\./", r"\bcd\b", r"\bpushd\b"):
+            assert not re.search(forbidden, code), line
+
+    # The statement script is stdlib Python for the runner's python3, in isolated mode.
+    assert bundle_statement_step["shell"] == "python3 -I {0}"
+    assert all(
+        s["shell"] == "bash" for s in bundle_steps if "run" in s and s is not bundle_statement_step
+    )
+    ast.parse(bundle_statement_step["run"], feature_version=RUNNERS_PYTHON)
+    imports = {
+        alias.name.split(".")[0]
+        for node in ast.walk(ast.parse(bundle_statement_step["run"]))
+        if isinstance(node, ast.Import | ast.ImportFrom)
+        for alias in (
+            node.names if isinstance(node, ast.Import) else [ast.alias(node.module or "")]
+        )
+    }
+    assert imports <= {"datetime", "json", "os", "pathlib", "re", "subprocess", "sys"}
+
+    # The same artifact as an image's.
+    [upload] = [s for s in bundle_steps if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert upload["with"]["name"] == "release"
+    assert upload["with"]["path"].splitlines() == [
+        "${{ runner.temp }}/release/statement.json",
+        "${{ runner.temp }}/release/statement.json.minisig",
+    ]
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert bundle_steps[-1] is upload
+
+
+def test_sign_bundle_is_sign_yml_but_its_statement(
+    workflow: dict[str, Any], bundle_workflow: dict[str, Any]
+) -> None:
+    # Every step but the statement's is sign.yml's, key for key, so sign.yml's tests hold for it.
+    assert workflow["name"] == "sign" and bundle_workflow["name"] == "sign-bundle"
+    assert set(bundle_workflow) == set(workflow)
+    job, bundle_job = workflow["jobs"]["sign"], bundle_workflow["jobs"]["sign"]
+    assert {k: v for k, v in bundle_job.items() if k != "steps"} == {
+        k: v for k, v in job.items() if k != "steps"
+    }
+    assert len(bundle_job["steps"]) == len(job["steps"])
+    for step, bundle_step in zip(job["steps"], bundle_job["steps"], strict=True):
+        if step.get("id") == "statement":
+            assert {k: v for k, v in bundle_step.items() if k not in ("env", "run")} == {
+                k: v for k, v in step.items() if k not in ("env", "run")
+            }
+        else:
+            assert bundle_step == step
+
+
+@pytest.mark.skipif(shutil.which("python3.12") is None, reason="no python3.12 on PATH")
+def test_the_bundle_statement_script_runs_on_python_3_12(
+    merged_repo: Git, run_bundle: Run, tmp_path: Path
+) -> None:
+    python = shutil.which("python3.12")
+    assert python
+    done = run_bundle(merged_repo, python=python)
+    assert done.returncode == 0, done.stderr
+    assert statement_of(tmp_path)["kind"] == "bundle"
+
+
+def test_the_example_bundle_statement_is_what_the_script_makes(
+    merged_repo: Git, run_bundle: Run, tmp_path: Path
+) -> None:
+    done = run_bundle(merged_repo)
+    assert done.returncode == 0, done.stderr
+    made = (runner_temp(tmp_path) / "release" / "statement.json").read_text()
+    example = BUNDLE_EXAMPLE.read_text()
+    stamp = re.compile(r'"signed_at": "[^"]+"')
+    [example_stamp] = stamp.findall(example)
+    assert len(stamp.findall(made)) == 1
+    assert stamp.sub(example_stamp, made) == example
