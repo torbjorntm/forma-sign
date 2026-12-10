@@ -1,0 +1,174 @@
+name: sign-bundle
+
+# Signs a release statement for a bundle built from the caller's commit on main: its repo,
+# commit, first-parent sequence, the bundle's name, arch and digest, with minisign. It is
+# sign.yml for a bundle instead of an image: the statement's kind is `bundle`, and its trusted
+# comment names that kind. Its caller is fs-platform, whose CI builds the agent's bundle. The
+# caller pins this workflow by commit and passes the one secret it needs, FS_RELEASE_SIGNING_KEY,
+# by name, never with `secrets: inherit`, which would hand this workflow every secret the caller
+# has. The key is the caller's `release-signing` environment secret, which only main can reach.
+#
+# It runs none of the caller's code. The caller's repository is checked out into subject-repo as
+# data, and the only programs that read it are `git rev-parse` and `git rev-list`. No step works
+# in it, and no script takes an input except through env:. The job downloads no tool but the
+# checksummed minisign: the statement script is stdlib Python, run with the runner's own python3.
+#
+# Actions are pinned by commit (the tag in the comment): a moved tag can't change what runs.
+on:
+  workflow_call:
+    inputs:
+      # The bundle's sha256, `sha256:` and 64 lower-case hex digits.
+      digest:
+        type: string
+        required: true
+      # The machine architecture the bundle's wheels are for: x86_64 or aarch64.
+      arch:
+        type: string
+        required: true
+    secrets:
+      # `required` fails a run whose caller didn't pass it; the sign step also fails it empty.
+      FS_RELEASE_SIGNING_KEY:
+        required: true
+
+jobs:
+  sign:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          path: subject-repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Write the statement
+        id: statement
+        shell: python3 -I {0}
+        env:
+          DIGEST: ${{ inputs.digest }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          # The statement for this run's commit, in stdlib Python. git is the only program it
+          # runs, on the checkout, and it refuses anything but a push to main. A refusal is one
+          # line that names no input, so nothing the caller chose is echoed into the log.
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from datetime import UTC, datetime
+          from pathlib import Path
+
+          FORMAT = "fs-release-statement/1"
+          NAME = "fs-agent"
+          ARCHES = ("x86_64", "aarch64")
+
+
+          def refuse(reason):
+              sys.exit(f"refused: {reason}")
+
+
+          def git(args):
+              done = subprocess.run(args, capture_output=True, text=True, check=False)
+              if done.returncode != 0:
+                  refuse(f"git {args[3]} failed")
+              return done.stdout.strip()
+
+
+          env = os.environ
+          if env.get("GITHUB_EVENT_NAME") != "push":
+              refuse("the event is not a push")
+          if env.get("GITHUB_REF") != "refs/heads/main":
+              refuse("the ref is not refs/heads/main")
+          repo = env.get("GITHUB_REPOSITORY", "")
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+              refuse("GITHUB_REPOSITORY is not owner/name")
+          digest = env.get("DIGEST", "")
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              refuse("the digest is not sha256: and 64 lower-case hex digits")
+          arch = env.get("ARCH", "")
+          if arch not in ARCHES:
+              refuse("the arch is not x86_64 or aarch64")
+          run_id = env.get("GITHUB_RUN_ID", "")
+          run_attempt = env.get("GITHUB_RUN_ATTEMPT", "")
+          if not (re.fullmatch(r"[0-9]+", run_id) and re.fullmatch(r"[0-9]+", run_attempt)):
+              refuse("GITHUB_RUN_ID or GITHUB_RUN_ATTEMPT is not a number")
+
+          # A shallow checkout would count too few commits.
+          if git(["git", "-C", "subject-repo", "rev-parse", "--is-shallow-repository"]) != "false":
+              refuse("the checkout is shallow")
+          commit = git(["git", "-C", "subject-repo", "rev-parse", "--verify", "HEAD^{commit}"])
+          if commit != env.get("GITHUB_SHA") or not re.fullmatch(r"[0-9a-f]{40}", commit):
+              refuse("the checkout's HEAD is not GITHUB_SHA")
+          sequence = int(git(["git", "-C", "subject-repo", "rev-list", "--first-parent", "--count", commit]))
+
+          statement = {
+              "format": FORMAT,
+              "kind": "bundle",
+              "repo": repo,
+              "commit": commit,
+              "sequence": sequence,
+              "name": NAME,
+              "arch": arch,
+              "digest": digest,
+              "run": {"id": int(run_id), "attempt": int(run_attempt)},
+              "signed_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
+          }
+          # The comment names the kind: a signature made for an image's statement can't be put
+          # on a bundle's, nor the other way round.
+          comment = f"{FORMAT} bundle {repo} {sequence} {commit}"
+
+          temp = Path(env["RUNNER_TEMP"])
+          (temp / "release").mkdir()
+          (temp / "release" / "statement.json").write_text(json.dumps(statement, indent=2) + "\n")
+          (temp / "trusted-comment").write_text(comment)
+          print(comment)
+
+      - name: Fetch minisign 0.12
+        shell: bash
+        env:
+          MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz
+          MINISIGN_SHA256: 9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --output "$RUNNER_TEMP/minisign.tar.gz" "$MINISIGN_URL"
+          echo "$MINISIGN_SHA256  $RUNNER_TEMP/minisign.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/minisign"
+          tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP/minisign" minisign-linux/x86_64/minisign
+
+      - name: Sign the statement
+        shell: bash
+        env:
+          FS_RELEASE_SIGNING_KEY: ${{ secrets.FS_RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "${FS_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error::FS_RELEASE_SIGNING_KEY is empty: the caller must pass it by name under secrets:, and its release-signing environment must hold the key"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/forma-sign.key"
+          umask 077
+          # printf is a bash builtin, so the key is on no program's command line. minisign gets
+          # the file, and not the variable.
+          printf '%s\n' "$FS_RELEASE_SIGNING_KEY" > "$key"
+          unset FS_RELEASE_SIGNING_KEY
+          # No -H: minisign 0.12 signs prehashed by default (-H is for verifying).
+          "$RUNNER_TEMP/minisign/minisign-linux/x86_64/minisign" -S -s "$key" \
+            -m "$RUNNER_TEMP/release/statement.json" \
+            -x "$RUNNER_TEMP/release/statement.json.minisig" \
+            -t "$(cat "$RUNNER_TEMP/trusted-comment")" < /dev/null
+
+      - name: Remove the key
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/forma-sign.key"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: release
+          path: |
+            ${{ runner.temp }}/release/statement.json
+            ${{ runner.temp }}/release/statement.json.minisig
+          if-no-files-found: error

@@ -1,6 +1,9 @@
 # forma-sign
 
-One reusable GitHub Actions workflow, `.github/workflows/sign.yml`, that signs a release statement for a commit on a repository's `main`. Maintained by Forma Systems.
+Two reusable GitHub Actions workflows that sign a release statement for a commit on a repository's `main`. Maintained by Forma Systems.
+
+- `.github/workflows/sign.yml` signs an image's digest (kind `image`), for a customer's repository.
+- `.github/workflows/sign-bundle.yml` signs a bundle's digest and arch (kind `bundle`), for fs-platform's agent bundle. It is `sign.yml` with another statement: every step but the statement's is the same, and so is everything below about the key, the checkout and the pins.
 
 ## What it signs
 
@@ -22,12 +25,32 @@ The signature's trusted comment is `fs-release-statement/1 <repo> <sequence> <co
 
 The run's artifact is `release`, holding `statement.json` and `statement.json.minisig`.
 
+### The bundle kind
+
+`sign-bundle.yml` signs a statement in the same format, `fs-release-statement/1`, of kind `bundle`:
+
+| Field | What it holds |
+|---|---|
+| `format` | `fs-release-statement/1` |
+| `kind` | `bundle` |
+| `repo` | the caller's `owner/name` (`GITHUB_REPOSITORY`) |
+| `commit` | the pushed commit, 40 hex digits |
+| `sequence` | the commit's first-parent count on `main`, from 1 |
+| `name` | `fs-agent` |
+| `arch` | the bundle's architecture, `x86_64` or `aarch64` |
+| `digest` | the bundle file's digest, `sha256:` and 64 hex digits |
+| `run` | `{"id": …, "attempt": …}` of the signing run |
+| `signed_at` | the time it was signed, UTC, to the second |
+
+Its trusted comment is `fs-release-statement/1 bundle <repo> <sequence> <commit>`: it names the kind, so a signature made for an image's statement can't be put on a bundle's, nor the other way round. `examples/bundle-statement.json` is one the tests make. The artifact is the same `release`.
+
 ## What it refuses
 
 It signs only a `push` to `refs/heads/main`. It refuses, and signs nothing, when:
 
 - the event isn't a push, or the ref isn't `refs/heads/main`;
-- the image isn't `ghcr.io/<repo>` in lower case;
+- the image isn't `ghcr.io/<repo>` in lower case (`sign.yml`);
+- the arch isn't `x86_64` or `aarch64` (`sign-bundle.yml`);
 - the digest isn't `sha256:` and 64 lower-case hex digits;
 - the checkout is shallow, or its `HEAD` isn't the run's commit (`GITHUB_SHA`);
 - the signing key is empty.
@@ -70,6 +93,25 @@ jobs:
 - Pass the key by name, never with `secrets: inherit`: `inherit` would hand the signer every secret your repository and organization have, and it works only within one organization. The name may exist only in your `release-signing` environment. The signer's job runs only for a push to `main` (its `if:`): a run on any other branch, or for any other event, skips it, so it never reaches the key. The sign step also fails a run whose key is empty.
 - Don't name the environment in your workflows: the signer names it.
 
+A bundle is signed the same way, with `sign-bundle.yml` and the bundle's digest and arch:
+
+```yaml
+jobs:
+  # ... a job `bundle` that builds the bundle, uploads it and outputs its digest ...
+
+  sign-bundle:
+    needs: bundle
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: torbjorntm/forma-sign/.github/workflows/sign-bundle.yml@<40-hex commit>  # <tag or date>
+    with:
+      digest: ${{ needs.bundle.outputs.digest }}
+      arch: x86_64
+    secrets:
+      FS_RELEASE_SIGNING_KEY: ${{ secrets.FS_RELEASE_SIGNING_KEY }}
+```
+
 ## Development
 
 ```bash
@@ -78,4 +120,4 @@ uv run ruff check . && uv run ruff format --check .
 uv run pytest -q
 ```
 
-The tests read the workflow as data: they check the pins, the job's conditions, where the key goes and that nothing touches the checkout but git. They run the statement script, and the signing step with a stand-in minisign, in temporary git repositories.
+The tests read the workflows as data: they check the pins, the job's conditions, where the key goes and that nothing touches the checkout but git. They run each statement script, and the signing step with a stand-in minisign, in temporary git repositories.
